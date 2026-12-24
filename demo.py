@@ -56,6 +56,23 @@ def main() -> None:
         f"-> lookup {index.lookup_token(wrong_token)}"
     )
 
+    # Key rotation: begin (dual-token lookup keeps old records
+    # findable), re-index from the values only the trusted side has,
+    # then drop the old key. Every token changes; results do not.
+    print("\nrotating to a fresh key...")
+    index.begin_rotation(secrets.token_bytes(32))
+    print(f"during rotation, search sara@example.com "
+          f"-> {index.search('sara@example.com', field='email')}")
+    moved = index.reindex(
+        [(record_id, email, "email") for record_id, email in RECORDS]
+    )
+    index.finish_rotation()
+    print(f"re-indexed {moved} records; after rotation, "
+          f"search sara@example.com "
+          f"-> {index.search('sara@example.com', field='email')}")
+    print(f"index still holds {len(index)} tokens for "
+          f"{index.record_count} records, under the new key only")
+
 
 if __name__ == "__main__":
     main()

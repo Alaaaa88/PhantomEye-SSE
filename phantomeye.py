@@ -26,6 +26,13 @@ Typical use::
     index.search("SARA@example.com", field="email")   # -> ["rec-001"]
     index.search("nobody@example.com", field="email") # -> []
 
+Key rotation is supported: ``begin_rotation(new_key)`` starts a
+transition in which searches check tokens under both the new and the
+previous key(s), ``reindex(entries)`` moves records to new-key tokens,
+and ``finish_rotation()`` drops the old key(s). Re-indexing needs the
+caller to supply the values again -- a token cannot be converted to a
+token under a different key, which is the point of keying it.
+
 Standard library only. Requires Python 3.10+.
 """
 
@@ -76,7 +83,33 @@ class BlindIndex:
     statement about the data structure, not a latency guarantee.
     """
 
-    def __init__(self, key: bytes, *, normalize_case: bool = True) -> None:
+    def __init__(
+        self,
+        key: bytes,
+        *,
+        normalize_case: bool = True,
+        previous_keys: Iterable[bytes] = (),
+    ) -> None:
+        self._key = self._validate_key(key)
+        # Keys retired by an in-progress rotation. Searches check tokens
+        # under these as well as the current key, so records that have
+        # not been re-indexed yet stay findable. New writes (add) only
+        # ever use the current key.
+        self._previous_keys: list[bytes] = []
+        for previous in previous_keys:
+            previous = self._validate_key(previous)
+            if previous == self._key or previous in self._previous_keys:
+                raise ValueError("previous_keys must differ from the current key and each other")
+            self._previous_keys.append(previous)
+        self._normalize_case = normalize_case
+        # token -> ordered set of record IDs (dict used as an ordered set,
+        # so re-adding the same record under the same value is a no-op and
+        # results come back in insertion order).
+        self._index: dict[str, dict[Hashable, None]] = {}
+        self._record_count = 0
+
+    @staticmethod
+    def _validate_key(key: bytes) -> bytes:
         if isinstance(key, (bytearray, memoryview)):
             key = bytes(key)
         if not isinstance(key, bytes):
@@ -89,13 +122,7 @@ class BlindIndex:
                 f"key must be at least {MIN_KEY_BYTES} bytes "
                 f"({RECOMMENDED_KEY_BYTES} recommended), got {len(key)}"
             )
-        self._key = key
-        self._normalize_case = normalize_case
-        # token -> ordered set of record IDs (dict used as an ordered set,
-        # so re-adding the same record under the same value is a no-op and
-        # results come back in insertion order).
-        self._index: dict[str, dict[Hashable, None]] = {}
-        self._record_count = 0
+        return key
 
     # -- token generation (trusted side: needs the key) --------------------
 
@@ -118,6 +145,16 @@ class BlindIndex:
             raise ValueError("field must not be empty")
         return field
 
+    def _token_with_key(self, key: bytes, value: str, field: str) -> str:
+        message = (
+            _TOKEN_DOMAIN
+            + b"\x00"
+            + field.encode("utf-8")
+            + b"\x00"
+            + self._normalize(value).encode("utf-8")
+        )
+        return hmac.new(key, message, hashlib.sha256).hexdigest()
+
     def make_token(self, value: str, *, field: str = "value") -> str:
         """Return the blind-index token for ``value`` under ``field``.
 
@@ -129,16 +166,27 @@ class BlindIndex:
         The full 256-bit HMAC-SHA256 output is used (64 hex characters).
         Truncating would shrink the index but introduce token collisions
         and false-positive matches, so this implementation does not.
+
+        This always uses the current key, including during a rotation:
+        new writes go under the new key only.
+        """
+        return self._token_with_key(self._key, value, self._validate_field(field))
+
+    def make_tokens(self, value: str, *, field: str = "value") -> list[str]:
+        """Tokens for ``value`` under the current and any previous keys.
+
+        Current key first. Outside a rotation this is a one-element list
+        equal to ``[make_token(value, field=field)]``. During a rotation
+        a trusted client can send all of these tokens to the storage
+        side, which looks each one up and merges the results -- that is
+        the dual-token lookup that keeps not-yet-re-indexed records
+        findable without the storage side holding any key.
         """
         field = self._validate_field(field)
-        message = (
-            _TOKEN_DOMAIN
-            + b"\x00"
-            + field.encode("utf-8")
-            + b"\x00"
-            + self._normalize(value).encode("utf-8")
-        )
-        return hmac.new(self._key, message, hashlib.sha256).hexdigest()
+        return [
+            self._token_with_key(key, value, field)
+            for key in (self._key, *self._previous_keys)
+        ]
 
     # -- indexing ----------------------------------------------------------
 
@@ -190,8 +238,140 @@ class BlindIndex:
 
         Returns an empty list when nothing matches -- including when the
         index was built with a different key, since tokens then differ.
+
+        During a key rotation this checks the token under the current
+        key and under every previous key, merging the results without
+        duplicates (a record re-indexed while its old entry still
+        existed, or added both before and after rotation began, appears
+        once). Current-key matches come first.
         """
-        return self.lookup_token(self.make_token(value, field=field))
+        seen: dict[Hashable, None] = {}
+        for token in self.make_tokens(value, field=field):
+            for record_id in self.lookup_token(token):
+                seen.setdefault(record_id, None)
+        return list(seen)
+
+    # -- key rotation ------------------------------------------------------
+    #
+    # Rotating the key means every token changes, and a token cannot be
+    # converted into the token for the same value under a new key --
+    # that irreversibility is what keying the HMAC buys. So rotation is
+    # a three-step transition driven by the trusted side, which is the
+    # only side that can recompute tokens from values:
+    #
+    #   1. begin_rotation(new_key): new writes use the new key; searches
+    #      check tokens under both keys (dual-token lookup), so records
+    #      indexed under the old key stay findable.
+    #   2. reindex(entries): the caller supplies (record_id, value,
+    #      field) entries again; each is added under the new key and
+    #      removed from its old-key token.
+    #   3. finish_rotation(): previous keys are dropped. Any record the
+    #      caller forgot to re-index becomes unfindable by search (its
+    #      old token is still in the index and still answers
+    #      lookup_token, but no search will compute that token again).
+    #
+    # Leakage is unchanged by rotation: equality and frequency patterns
+    # are visible under either key, and during the transition an
+    # observer of the index can plausibly link an old token to its
+    # replacement by identical record-ID sets and timing. Rotation
+    # limits the value of a leaked old key for *future* index
+    # snapshots; it does nothing for snapshots already taken, which
+    # remain testable offline by whoever holds the old key.
+
+    @property
+    def rotation_in_progress(self) -> bool:
+        """True while previous keys are still accepted for searching."""
+        return bool(self._previous_keys)
+
+    @property
+    def previous_key_count(self) -> int:
+        """How many retired keys searches still check (keys stay secret)."""
+        return len(self._previous_keys)
+
+    def begin_rotation(self, new_key: bytes) -> None:
+        """Start rotating to ``new_key``; keep searching under old keys.
+
+        Raises if ``new_key`` is invalid, equals the current key, or is
+        already a previous key (rotating back to a retired key would
+        resurrect its tokens). Beginning a second rotation before
+        finishing the first is allowed: all retired keys stay searchable
+        until :meth:`finish_rotation`.
+        """
+        new_key = self._validate_key(new_key)
+        if new_key == self._key:
+            raise ValueError("new_key must differ from the current key")
+        if new_key in self._previous_keys:
+            raise ValueError("new_key is a retired key; generate a fresh key instead")
+        self._previous_keys.insert(0, self._key)
+        self._key = new_key
+
+    def reindex(
+        self, entries: Iterable[tuple[Hashable, str] | tuple[Hashable, str, str]]
+    ) -> int:
+        """Move ``entries`` from previous-key tokens to current-key tokens.
+
+        Each entry is ``(record_id, value)`` or ``(record_id, value,
+        field)``. The caller must supply the values: they are not (and
+        must not be) recoverable from the index. Each entry is added
+        under the current key and removed from its token under every
+        previous key; empty token buckets are deleted. Returns how many
+        entries had an old-key entry removed (i.e. were actually moved);
+        entries that were not in the index are simply added.
+        """
+        moved = 0
+        for entry in entries:
+            if len(entry) == 2:
+                record_id, value = entry
+                field = "value"
+            elif len(entry) == 3:
+                record_id, value, field = entry
+            else:
+                raise ValueError(
+                    "reindex entries must be (record_id, value) or "
+                    "(record_id, value, field)"
+                )
+            field = self._validate_field(field)
+            self.add(record_id, value, field=field)
+            removed = False
+            for key in self._previous_keys:
+                old_token = self._token_with_key(key, value, field)
+                bucket = self._index.get(old_token)
+                if bucket is not None and record_id in bucket:
+                    del bucket[record_id]
+                    self._record_count -= 1
+                    removed = True
+                    if not bucket:
+                        del self._index[old_token]
+            if removed:
+                moved += 1
+        return moved
+
+    def finish_rotation(self) -> None:
+        """Drop all previous keys; searches use only the current key.
+
+        Call this only after every record has been re-indexed (or
+        deliberately abandoned): un-re-indexed records stop being
+        findable by :meth:`search` from this point.
+        """
+        self._previous_keys.clear()
+
+    def rotate_key(
+        self,
+        new_key: bytes,
+        entries: Iterable[tuple[Hashable, str] | tuple[Hashable, str, str]],
+    ) -> int:
+        """Rotate to ``new_key`` and re-index ``entries`` in one call.
+
+        Equivalent to begin_rotation + reindex + finish_rotation, and
+        returns reindex's moved count. If reindexing raises partway,
+        the index is left mid-rotation (dual-token lookup still active)
+        rather than with the old key dropped -- finish or retry from
+        there instead of losing findability.
+        """
+        self.begin_rotation(new_key)
+        moved = self.reindex(entries)
+        self.finish_rotation()
+        return moved
 
     # -- introspection -----------------------------------------------------
 
@@ -212,5 +392,6 @@ class BlindIndex:
         # Deliberately excludes the key.
         return (
             f"BlindIndex(tokens={len(self)}, records={self._record_count}, "
-            f"normalize_case={self._normalize_case})"
+            f"normalize_case={self._normalize_case}, "
+            f"previous_keys={len(self._previous_keys)})"
         )

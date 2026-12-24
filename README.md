@@ -74,7 +74,7 @@ Requires Python 3.10+. No dependencies.
 
 ```bash
 python3 demo.py                                  # synthetic end-to-end demo
-python3 -m unittest discover -s tests -v         # 16 tests
+python3 -m unittest discover -s tests -v         # 27 tests
 python3 benchmark.py                             # reproducible benchmark
 ```
 
@@ -102,6 +102,44 @@ when indexing and searching, and can be disabled with
 `BlindIndex(key, normalize_case=False)` for case-sensitive identifiers.
 Normalization is a matching decision: values differing only by case or
 surrounding whitespace intentionally share a token.
+
+## Key rotation
+
+Keys eventually need rotating — suspected exposure, staff changes, policy.
+Rotation here is a three-step transition, because of a constraint worth
+stating plainly: **a token cannot be converted into the token for the same
+value under a new key.** That irreversibility is what keying the HMAC buys,
+so re-indexing requires the trusted side to supply the values again; the
+storage side cannot do it alone.
+
+```python
+index.begin_rotation(secrets.token_bytes(32))
+# Dual-token lookup: searches now check tokens under the new key AND the
+# previous key (make_tokens returns both), so records not yet re-indexed
+# stay findable. New writes go under the new key only.
+index.search("sara@example.com", field="email")   # still works
+
+moved = index.reindex([("rec-001", "sara@example.com", "email"), ...])
+# Each entry is added under the new key and removed from its old token.
+
+index.finish_rotation()
+# Previous key dropped. Anything not re-indexed is no longer findable by
+# search — re-index everything, or use rotate_key(new_key, entries) to do
+# all three steps in one call.
+```
+
+Beginning a second rotation before finishing the first is allowed (all
+retired keys stay searchable until `finish_rotation()`), and
+`BlindIndex(new_key, previous_keys=[old_key])` resumes a rotation after a
+restart. Rotating back to a retired key is rejected.
+
+What rotation does **not** do: the leakage below is unchanged — equality
+and frequency patterns are visible under either key, and during the
+transition an observer of the index can plausibly link an old token to its
+replacement by identical record-ID sets and timing. Rotation limits the
+value of a leaked old key for future index snapshots; snapshots already
+taken remain testable offline by whoever holds that key. Treat a leaked
+key as leaked data for low-entropy fields, rotated or not.
 
 ## Threat model and leakage — read this before using the idea
 
@@ -168,6 +206,9 @@ claim that response time is identical at any scale.
   rejected on purpose — derive a key with a proper KDF if needed.
 - **Versioned domain separation** (`phantomeye:v1 ‖ field ‖ value`) so a
   future token format can coexist with existing tokens.
+- **Rotation keeps records findable throughout** via dual-token lookup,
+  and fails safe: if re-indexing raises partway, the old key is not
+  dropped, so nothing silently becomes unfindable.
 - **Stdlib only, tests in CI** on Python 3.10–3.12. If a claim in this
   README is not backed by code or a test, it is a bug — please open an
   issue.

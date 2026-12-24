@@ -9,6 +9,8 @@ import unittest
 from phantomeye import BlindIndex
 
 KEY = bytes(range(32))  # fixed test key -- never use a known key for real data
+NEW_KEY = bytes(range(32, 64))
+THIRD_KEY = bytes(range(64, 96))
 
 
 class BlindIndexTest(unittest.TestCase):
@@ -132,6 +134,162 @@ class BlindIndexTest(unittest.TestCase):
 
     def test_repr_does_not_leak_key(self):
         self.assertNotIn(KEY.hex(), repr(self.index))
+
+
+class KeyRotationTest(unittest.TestCase):
+    def setUp(self):
+        self.index = BlindIndex(KEY)
+        self.index.add("rec-001", "sara@example.com", field="email")
+        self.index.add("rec-003", "sara@example.com", field="email")
+        self.index.add("rec-002", "omar@example.com", field="email")
+        self.entries = [
+            ("rec-001", "sara@example.com", "email"),
+            ("rec-003", "sara@example.com", "email"),
+            ("rec-002", "omar@example.com", "email"),
+        ]
+
+    def test_dual_token_lookup_during_rotation(self):
+        old_token = self.index.make_token("sara@example.com", field="email")
+        self.index.begin_rotation(NEW_KEY)
+        self.assertTrue(self.index.rotation_in_progress)
+        self.assertEqual(self.index.previous_key_count, 1)
+        # Nothing re-indexed yet, but old records stay findable.
+        self.assertEqual(
+            self.index.search("sara@example.com", field="email"),
+            ["rec-001", "rec-003"],
+        )
+        tokens = self.index.make_tokens("sara@example.com", field="email")
+        self.assertEqual(len(tokens), 2)
+        self.assertEqual(tokens[1], old_token)  # current first, then previous
+        self.assertNotEqual(tokens[0], old_token)
+
+    def test_new_writes_use_new_key_only(self):
+        self.index.begin_rotation(NEW_KEY)
+        token = self.index.add("rec-004", "layla@example.com", field="email")
+        self.assertEqual(token, BlindIndex(NEW_KEY).make_token(
+            "layla@example.com", field="email"))
+        old_key_token = BlindIndex(KEY).make_token(
+            "layla@example.com", field="email")
+        self.assertEqual(self.index.lookup_token(old_key_token), [])
+        self.assertEqual(
+            self.index.search("layla@example.com", field="email"), ["rec-004"])
+
+    def test_reindex_moves_records_and_removes_old_tokens(self):
+        old_tokens = set(self.index.tokens())
+        self.index.begin_rotation(NEW_KEY)
+        moved = self.index.reindex(self.entries)
+        self.assertEqual(moved, 3)
+        self.assertEqual(self.index.record_count, 3)  # moved, not duplicated
+        self.assertEqual(len(self.index), 2)          # two values, two tokens
+        self.assertTrue(old_tokens.isdisjoint(self.index.tokens()))
+        for token in old_tokens:
+            self.assertEqual(self.index.lookup_token(token), [])
+        self.assertEqual(
+            self.index.search("sara@example.com", field="email"),
+            ["rec-001", "rec-003"],
+        )
+
+    def test_finish_rotation_drops_old_key(self):
+        self.index.begin_rotation(NEW_KEY)
+        # Re-index only Sara's records; Omar's is deliberately forgotten.
+        self.index.reindex(self.entries[:2])
+        self.index.finish_rotation()
+        self.assertFalse(self.index.rotation_in_progress)
+        self.assertEqual(
+            self.index.search("sara@example.com", field="email"),
+            ["rec-001", "rec-003"],
+        )
+        # The forgotten record is no longer findable by search, even
+        # though its old token still sits in the index.
+        self.assertEqual(self.index.search("omar@example.com", field="email"), [])
+        old_token = BlindIndex(KEY).make_token("omar@example.com", field="email")
+        self.assertEqual(self.index.lookup_token(old_token), ["rec-002"])
+
+    def test_rotate_key_end_to_end(self):
+        old_tokens = set(self.index.tokens())
+        moved = self.index.rotate_key(NEW_KEY, self.entries)
+        self.assertEqual(moved, 3)
+        self.assertFalse(self.index.rotation_in_progress)
+        self.assertTrue(old_tokens.isdisjoint(self.index.tokens()))
+        self.assertEqual(
+            self.index.search("omar@example.com", field="email"), ["rec-002"])
+        # Tokens now equal a fresh index built directly under the new key.
+        fresh = BlindIndex(NEW_KEY)
+        for record_id, value, field in self.entries:
+            fresh.add(record_id, value, field=field)
+        self.assertEqual(set(self.index.tokens()), set(fresh.tokens()))
+
+    def test_search_deduplicates_across_keys(self):
+        self.index.begin_rotation(NEW_KEY)
+        # Same record added again under the new key before re-indexing:
+        # it exists under both tokens but must be returned once.
+        self.index.add("rec-001", "sara@example.com", field="email")
+        self.assertEqual(
+            self.index.search("sara@example.com", field="email"),
+            ["rec-001", "rec-003"],
+        )
+
+    def test_invalid_rotation_keys_rejected_and_state_unchanged(self):
+        with self.assertRaises(ValueError):
+            self.index.begin_rotation(KEY)          # same as current
+        with self.assertRaises(ValueError):
+            self.index.begin_rotation(b"too-short")
+        with self.assertRaises(TypeError):
+            self.index.begin_rotation("a-passphrase-is-not-a-key")
+        self.assertFalse(self.index.rotation_in_progress)
+        self.index.begin_rotation(NEW_KEY)
+        with self.assertRaises(ValueError):
+            self.index.begin_rotation(KEY)          # retired key reuse
+        self.assertEqual(self.index.previous_key_count, 1)
+
+    def test_chained_rotation_searches_all_previous_keys(self):
+        self.index.begin_rotation(NEW_KEY)
+        self.index.add("rec-004", "layla@example.com", field="email")
+        self.index.begin_rotation(THIRD_KEY)
+        self.assertEqual(self.index.previous_key_count, 2)
+        # Records from both earlier keys remain findable.
+        self.assertEqual(
+            self.index.search("sara@example.com", field="email"),
+            ["rec-001", "rec-003"],
+        )
+        self.assertEqual(
+            self.index.search("layla@example.com", field="email"), ["rec-004"])
+        moved = self.index.reindex(
+            self.entries + [("rec-004", "layla@example.com", "email")])
+        self.assertEqual(moved, 4)
+        self.index.finish_rotation()
+        self.assertEqual(
+            self.index.search("layla@example.com", field="email"), ["rec-004"])
+
+    def test_reindex_respects_field_separation(self):
+        index = BlindIndex(KEY)
+        index.add("rec-001", "sara", field="username")
+        index.add("rec-002", "sara", field="email")
+        index.begin_rotation(NEW_KEY)
+        moved = index.reindex([("rec-001", "sara", "username")])
+        self.assertEqual(moved, 1)
+        index.finish_rotation()
+        self.assertEqual(index.search("sara", field="username"), ["rec-001"])
+        self.assertEqual(index.search("sara", field="email"), [])
+
+    def test_rotation_stores_no_plaintext_and_repr_hides_keys(self):
+        self.index.rotate_key(NEW_KEY, self.entries)
+        self.assertNotIn("sara", repr(self.index._index))
+        self.assertNotIn(KEY.hex(), repr(self.index))
+        self.assertNotIn(NEW_KEY.hex(), repr(self.index))
+
+    def test_previous_keys_constructor_argument(self):
+        # A process restarted mid-rotation can resume dual lookup.
+        old_token = self.index.make_token("sara@example.com", field="email")
+        resumed = BlindIndex(NEW_KEY, previous_keys=[KEY])
+        resumed._index[old_token] = {"rec-001": None, "rec-003": None}
+        resumed._record_count = 2
+        self.assertEqual(
+            resumed.search("sara@example.com", field="email"),
+            ["rec-001", "rec-003"],
+        )
+        with self.assertRaises(ValueError):
+            BlindIndex(NEW_KEY, previous_keys=[NEW_KEY])
 
 
 if __name__ == "__main__":
